@@ -18,10 +18,9 @@ const WINDOW_SIZES = [10, 20, 50, 100]
 const LOOKBACK_OPTIONS = [
   { label: "1h", hours: 1 },
   { label: "4h", hours: 4 },
+  { label: "8h", hours: 8 },
   { label: "12h", hours: 12 },
   { label: "24h", hours: 24 },
-  { label: "3d", hours: 72 },
-  { label: "7d", hours: 168 },
 ]
 
 // ── VPIN Engine ───────────────────────────────────────────────────────────────
@@ -139,7 +138,7 @@ export default function VPINPage() {
   const [price, setPrice] = useState(0)
   const [connected, setConnected] = useState(false)
   const [loading, setLoading] = useState(true)
-  const [historicalCandles, setHistoricalCandles] = useState(0)
+  const [historicalTicks, setHistoricalTicks] = useState(0)
 
   const priceChartDiv = useRef<HTMLDivElement>(null)
   const vpinChartDiv = useRef<HTMLDivElement>(null)
@@ -210,25 +209,32 @@ export default function VPINPage() {
     // Close old WS
     if (wsRef.current) { wsRef.current.close(); wsRef.current = null }
 
-    // Fetch historical candles then connect WS
-    fetch(`/api/candles?exchange=${exchange}&symbol=${encodeURIComponent(symbol)}&tf=1m&hours=${lookback}`)
+    // Fetch historical ticks from Railway proxy then connect WS
+    fetch(`/api/ticks?exchange=${exchange}&symbol=${encodeURIComponent(symbol)}&hours=${lookback}`)
       .then(r => r.json())
       .then(json => {
-        const candles = json.data || []
-        setHistoricalCandles(candles.length)
+        const ticks = json.ticks || [] // [[t_ms, price, qty, isBuy(0|1)], ...]
+        setHistoricalTicks(ticks.length)
 
-        // Process historical candles into VPIN
+        // Process historical ticks into VPIN — true tick-by-tick!
         const priceData: { time: Time; value: number }[] = []
         const histData: { time: Time; value: number; color: string }[] = []
+        let lastPriceTime = 0
 
-        for (const c of candles) {
-          const time = c.t as Time
-          const mid = (c.h + c.l) / 2
-          priceData.push({ time, value: c.c })
+        for (const [t, p, q, b] of ticks) {
+          const timeSec = t / 1000
+          const buyVol = b ? q : 0
+          const sellVol = b ? 0 : q
 
-          const completed = calc.feed(c.t, mid, c.vb || 0, c.vs || 0)
-          for (const b of completed) {
-            histData.push({ time: b.endTime as Time, value: b.vpin, color: toxColor(b.vpin) })
+          // Downsample price chart (every 100th tick or new second)
+          if (timeSec > lastPriceTime) {
+            priceData.push({ time: timeSec as Time, value: p })
+            lastPriceTime = timeSec
+          }
+
+          const completed = calc.feed(timeSec, p, buyVol, sellVol)
+          for (const bucket of completed) {
+            histData.push({ time: bucket.endTime as Time, value: bucket.vpin, color: toxColor(bucket.vpin) })
           }
         }
 
@@ -242,7 +248,7 @@ export default function VPINPage() {
 
         setVpin(calc.rolling)
         setBucketCount(calc.buckets.length)
-        setPrice(candles.length ? candles[candles.length - 1].c : 0)
+        setPrice(ticks.length ? ticks[ticks.length - 1][1] : 0)
         setLoading(false)
 
         // Now connect WS for live continuation
@@ -351,9 +357,9 @@ export default function VPINPage() {
             {opt.label}
           </button>
         ))}
-        {historicalCandles > 0 && (
+        {historicalTicks > 0 && (
           <span style={{ fontSize: 10, color: "#444", alignSelf: "center", marginLeft: 6 }}>
-            {historicalCandles} candles → {bucketCount} buckets
+            {historicalTicks.toLocaleString()} ticks → {bucketCount} buckets
           </span>
         )}
       </div>
@@ -427,8 +433,8 @@ export default function VPINPage() {
       </div>
 
       <p style={{ fontSize: 10, color: "#333", marginTop: 16 }}>
-        Historical VPIN computed from 1-minute candles (MMT buy/sell volume). Live ticks continue from last candle.
-        Based on Easley, López de Prado &amp; O&apos;Hara (2011).
+        True tick-by-tick VPIN from stored trade data. Volume buckets fill purely by trade volume, not time.
+        Live ticks continue seamlessly from historical. Based on Easley, López de Prado &amp; O&apos;Hara (2011).
       </p>
 
       <style>{`

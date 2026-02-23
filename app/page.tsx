@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useRef, useState, useCallback } from "react"
+import { useEffect, useRef, useState } from "react"
 import type { IChartApi, ISeriesApi, Time } from "lightweight-charts"
 
 // ── Config ────────────────────────────────────────────────────────────────────
@@ -15,6 +15,14 @@ const SYMBOLS = [
 ]
 const BUCKET_SIZES = [50, 100, 250, 500, 1000, 2500, 5000]
 const WINDOW_SIZES = [10, 20, 50, 100]
+const LOOKBACK_OPTIONS = [
+  { label: "1h", hours: 1 },
+  { label: "4h", hours: 4 },
+  { label: "12h", hours: 12 },
+  { label: "24h", hours: 24 },
+  { label: "3d", hours: 72 },
+  { label: "7d", hours: 168 },
+]
 
 // ── VPIN Engine ───────────────────────────────────────────────────────────────
 interface Bucket {
@@ -33,40 +41,47 @@ class VPINCalc {
   sellAcc = 0
   priceAcc = 0
   volAcc = 0
-  startTime = 0
 
   constructor(bs: number, ws: number) {
     this.bucketSize = bs
     this.windowSize = ws
   }
 
-  addTrade(time: number, price: number, qty: number, isBuy: boolean): Bucket | null {
-    if (qty <= 0) return null
-    if (this.volAcc === 0) this.startTime = time
-    if (isBuy) this.buyAcc += qty
-    else this.sellAcc += qty
-    this.priceAcc += price * qty
-    this.volAcc += qty
+  // Feed buy/sell volume (from candle or tick)
+  feed(time: number, price: number, buyVol: number, sellVol: number): Bucket[] {
+    this.buyAcc += buyVol
+    this.sellAcc += sellVol
+    this.priceAcc += price * (buyVol + sellVol)
+    this.volAcc += buyVol + sellVol
 
-    if (this.buyAcc + this.sellAcc < this.bucketSize) return null
+    const completed: Bucket[] = []
 
-    const total = this.buyAcc + this.sellAcc
-    const imb = Math.abs(this.buyAcc - this.sellAcc)
-    const bucket: Bucket = {
-      endTime: time,
-      buyVol: this.buyAcc,
-      sellVol: this.sellAcc,
-      vpin: imb / total,
-      avgPrice: this.priceAcc / this.volAcc,
+    while (this.buyAcc + this.sellAcc >= this.bucketSize) {
+      const total = this.buyAcc + this.sellAcc
+      const ratio = this.bucketSize / total
+      const bBuy = this.buyAcc * ratio
+      const bSell = this.sellAcc * ratio
+      const imb = Math.abs(bBuy - bSell)
+
+      completed.push({
+        endTime: time,
+        buyVol: bBuy,
+        sellVol: bSell,
+        vpin: imb / this.bucketSize,
+        avgPrice: this.volAcc > 0 ? this.priceAcc / this.volAcc : price,
+      })
+
+      this.buyAcc -= bBuy
+      this.sellAcc -= bSell
+      this.priceAcc = 0
+      this.volAcc = 0
     }
-    this.buckets.push(bucket)
-    if (this.buckets.length > 500) this.buckets = this.buckets.slice(-500)
 
-    this.buyAcc = 0
-    this.sellAcc = 0
-    this.priceAcc = 0
-    this.volAcc = 0
-    return bucket
+    if (completed.length) {
+      this.buckets.push(...completed)
+      if (this.buckets.length > 2000) this.buckets = this.buckets.slice(-2000)
+    }
+    return completed
   }
 
   get rolling(): number {
@@ -79,6 +94,19 @@ class VPINCalc {
 
   get fillPct(): number {
     return Math.min(100, ((this.buyAcc + this.sellAcc) / this.bucketSize) * 100)
+  }
+
+  // Get rolling VPIN at each bucket point (for chart line)
+  rollingHistory(): { time: number; value: number }[] {
+    const result: { time: number; value: number }[] = []
+    for (let i = 0; i < this.buckets.length; i++) {
+      const start = Math.max(0, i - this.windowSize + 1)
+      const w = this.buckets.slice(start, i + 1)
+      const sumImb = w.reduce((s, b) => s + Math.abs(b.buyVol - b.sellVol), 0)
+      const sumVol = w.reduce((s, b) => s + b.buyVol + b.sellVol, 0)
+      result.push({ time: this.buckets[i].endTime, value: sumVol > 0 ? sumImb / sumVol : 0 })
+    }
+    return result
   }
 }
 
@@ -102,14 +130,16 @@ export default function VPINPage() {
   const [symbol, setSymbol] = useState("btc/usd")
   const [bucketSize, setBucketSize] = useState(500)
   const [windowSize, setWindowSize] = useState(50)
+  const [lookback, setLookback] = useState(24)
   const [vpin, setVpin] = useState(0)
-  const [ticks, setTicks] = useState(0)
   const [bucketCount, setBucketCount] = useState(0)
   const [fillPct, setFillPct] = useState(0)
   const [buyAcc, setBuyAcc] = useState(0)
   const [sellAcc, setSellAcc] = useState(0)
   const [price, setPrice] = useState(0)
   const [connected, setConnected] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [historicalCandles, setHistoricalCandles] = useState(0)
 
   const priceChartDiv = useRef<HTMLDivElement>(null)
   const vpinChartDiv = useRef<HTMLDivElement>(null)
@@ -139,18 +169,18 @@ export default function VPINPage() {
       }
 
       const pc = lc.createChart(priceChartDiv.current!, { ...opts, width: priceChartDiv.current!.clientWidth, height: 300 })
-      const ps = pc.addSeries(lc.LineSeries, { color: "#32D695", lineWidth: 1, lastValueVisible: true, priceLineVisible: true })
+      const ps = pc.addSeries(lc.LineSeries, { color: "#4A90D9", lineWidth: 2, lastValueVisible: true, priceLineVisible: true })
       priceChartApi.current = pc
       priceSeriesRef.current = ps
 
       const vc = lc.createChart(vpinChartDiv.current!, { ...opts, width: vpinChartDiv.current!.clientWidth, height: 200 })
       const vh = vc.addSeries(lc.HistogramSeries, { priceFormat: { type: "price" as const, precision: 3, minMove: 0.001 } })
-      const vl = vc.addSeries(lc.LineSeries, { color: "#F5A623", lineWidth: 2, priceLineVisible: false, priceFormat: { type: "price" as const, precision: 3, minMove: 0.001 } })
+      const vl = vc.addSeries(lc.LineSeries, { color: "#FF4C61", lineWidth: 2, priceLineVisible: false, priceFormat: { type: "price" as const, precision: 3, minMove: 0.001 } })
       vpinChartApi.current = vc
       vpinHistRef.current = vh
       vpinLineRef.current = vl
 
-      // Sync crosshairs
+      // Sync
       pc.timeScale().subscribeVisibleLogicalRangeChange((r) => { if (r) vc.timeScale().setVisibleLogicalRange(r) })
       vc.timeScale().subscribeVisibleLogicalRangeChange((r) => { if (r) pc.timeScale().setVisibleLogicalRange(r) })
 
@@ -159,142 +189,179 @@ export default function VPINPage() {
         if (vpinChartDiv.current) vc.applyOptions({ width: vpinChartDiv.current.clientWidth })
       })
       ro.observe(priceChartDiv.current!)
-
-      return () => { ro.disconnect(); pc.remove(); vc.remove() }
     })
 
     return () => { dead = true }
   }, [])
 
-  // ── Reset calc on param change ──────────────────────────────────────────────
+  // ── Load historical + connect live ──────────────────────────────────────────
   useEffect(() => {
-    calcRef.current = new VPINCalc(bucketSize, windowSize)
+    // Reset
+    const calc = new VPINCalc(bucketSize, windowSize)
+    calcRef.current = calc
     ticksRef.current = 0
-    setTicks(0)
-    setBucketCount(0)
+    setLoading(true)
     setVpin(0)
-    setFillPct(0)
-    setBuyAcc(0)
-    setSellAcc(0)
+    setBucketCount(0)
     priceSeriesRef.current?.setData([])
     vpinHistRef.current?.setData([])
     vpinLineRef.current?.setData([])
-  }, [bucketSize, windowSize, exchange, symbol])
 
-  // ── WebSocket ───────────────────────────────────────────────────────────────
-  useEffect(() => {
-    const ws = new WebSocket(WS_URL)
-    wsRef.current = ws
+    // Close old WS
+    if (wsRef.current) { wsRef.current.close(); wsRef.current = null }
 
-    ws.onopen = () => {
-      setConnected(true)
-      ws.send(JSON.stringify({ type: "subscribe", channel: "trades", exchange, symbol }))
-    }
+    // Fetch historical candles then connect WS
+    fetch(`/api/candles?exchange=${exchange}&symbol=${encodeURIComponent(symbol)}&tf=1m&hours=${lookback}`)
+      .then(r => r.json())
+      .then(json => {
+        const candles = json.data || []
+        setHistoricalCandles(candles.length)
 
-    ws.onmessage = (e) => {
-      try {
-        const msg = JSON.parse(e.data)
-        if (msg.type !== "data" || msg.channel !== "trades") return
-        const d = msg.data
-        if (!d?.p || !d?.q) return
+        // Process historical candles into VPIN
+        const priceData: { time: Time; value: number }[] = []
+        const histData: { time: Time; value: number; color: string }[] = []
 
-        const time = d.t / 1000
-        const px = d.p
-        const qty = d.q
-        const isBuy = !!d.b
+        for (const c of candles) {
+          const time = c.t as Time
+          const mid = (c.h + c.l) / 2
+          priceData.push({ time, value: c.c })
 
-        ticksRef.current++
-        if (ticksRef.current % 10 === 0) setTicks(ticksRef.current)
-        setPrice(px)
-
-        // Update price chart (every 5th tick to avoid overload)
-        if (ticksRef.current % 5 === 0) {
-          priceSeriesRef.current?.update({ time: time as Time, value: px })
+          const completed = calc.feed(c.t, mid, c.vb || 0, c.vs || 0)
+          for (const b of completed) {
+            histData.push({ time: b.endTime as Time, value: b.vpin, color: toxColor(b.vpin) })
+          }
         }
 
-        // Feed VPIN engine
-        const calc = calcRef.current
-        const bucket = calc.addTrade(time, px, qty, isBuy)
+        // Set historical chart data
+        priceSeriesRef.current?.setData(priceData)
+        vpinHistRef.current?.setData(histData)
 
-        if (bucket) {
-          setBucketCount(calc.buckets.length)
-          setVpin(calc.rolling)
+        // Rolling VPIN line
+        const rollingData = calc.rollingHistory().map(r => ({ time: r.time as Time, value: r.value }))
+        vpinLineRef.current?.setData(rollingData)
 
-          // Update VPIN histogram
-          vpinHistRef.current?.update({
-            time: bucket.endTime as Time,
-            value: bucket.vpin,
-            color: toxColor(bucket.vpin),
-          })
+        setVpin(calc.rolling)
+        setBucketCount(calc.buckets.length)
+        setPrice(candles.length ? candles[candles.length - 1].c : 0)
+        setLoading(false)
 
-          // Update rolling line
-          vpinLineRef.current?.update({
-            time: bucket.endTime as Time,
-            value: calc.rolling,
-          })
+        // Now connect WS for live continuation
+        const ws = new WebSocket(WS_URL)
+        wsRef.current = ws
+
+        ws.onopen = () => {
+          setConnected(true)
+          ws.send(JSON.stringify({ type: "subscribe", channel: "trades", exchange, symbol }))
         }
 
-        // Update fill stats periodically
-        if (ticksRef.current % 20 === 0) {
-          setFillPct(calc.fillPct)
-          setBuyAcc(calc.buyAcc)
-          setSellAcc(calc.sellAcc)
-        }
-      } catch {}
-    }
+        ws.onmessage = (e) => {
+          try {
+            const msg = JSON.parse(e.data)
+            if (msg.type !== "data" || msg.channel !== "trades") return
+            const d = msg.data
+            if (!d?.p || !d?.q) return
 
-    ws.onclose = () => setConnected(false)
-    ws.onerror = () => setConnected(false)
+            const time = d.t / 1000
+            const px = d.p
+            const qty = d.q
+            const isBuy = !!d.b
+
+            ticksRef.current++
+            setPrice(px)
+
+            // Price chart
+            if (ticksRef.current % 5 === 0) {
+              priceSeriesRef.current?.update({ time: time as Time, value: px })
+            }
+
+            // VPIN
+            const buyVol = isBuy ? qty : 0
+            const sellVol = isBuy ? 0 : qty
+            const completed = calc.feed(time, px, buyVol, sellVol)
+
+            for (const b of completed) {
+              vpinHistRef.current?.update({ time: b.endTime as Time, value: b.vpin, color: toxColor(b.vpin) })
+              vpinLineRef.current?.update({ time: b.endTime as Time, value: calc.rolling })
+            }
+
+            if (ticksRef.current % 20 === 0) {
+              setVpin(calc.rolling)
+              setBucketCount(calc.buckets.length)
+              setFillPct(calc.fillPct)
+              setBuyAcc(calc.buyAcc)
+              setSellAcc(calc.sellAcc)
+            }
+          } catch {}
+        }
+
+        ws.onclose = () => setConnected(false)
+        ws.onerror = () => setConnected(false)
+      })
+      .catch(() => setLoading(false))
 
     return () => {
-      ws.close()
-      wsRef.current = null
+      if (wsRef.current) { wsRef.current.close(); wsRef.current = null }
     }
-  }, [exchange, symbol])
+  }, [exchange, symbol, bucketSize, windowSize, lookback])
 
   const vpinColor = toxColor(vpin)
 
   return (
-    <div style={{ maxWidth: 900, margin: "0 auto", padding: 16 }}>
+    <div style={{ maxWidth: 960, margin: "0 auto", padding: 16 }}>
       {/* Header */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
         <div>
-          <h1 style={{ margin: 0, fontSize: 20, fontWeight: 900, letterSpacing: 2 }}>VPIN</h1>
+          <h1 style={{ margin: 0, fontSize: 22, fontWeight: 900, letterSpacing: 2 }}>VPIN</h1>
           <p style={{ margin: 0, fontSize: 11, color: "#555" }}>Volume-Synchronized Probability of Informed Trading</p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <span style={{ width: 8, height: 8, borderRadius: "50%", background: connected ? "#32D695" : "#FF4C61", animation: connected ? "pulse 2s infinite" : "none" }} />
-          <span style={{ fontSize: 11, color: connected ? "#32D695" : "#FF4C61", fontWeight: 700 }}>
-            {connected ? "LIVE" : "DISCONNECTED"}
+          <span style={{ width: 8, height: 8, borderRadius: "50%", background: connected ? "#32D695" : loading ? "#F5A623" : "#FF4C61" }} />
+          <span style={{ fontSize: 11, color: connected ? "#32D695" : loading ? "#F5A623" : "#FF4C61", fontWeight: 700 }}>
+            {loading ? "LOADING..." : connected ? "LIVE" : "OFFLINE"}
           </span>
         </div>
       </div>
 
       {/* Controls */}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
-        <select value={exchange} onChange={e => setExchange(e.target.value)}
-          style={selectStyle}>
+        <select value={exchange} onChange={e => setExchange(e.target.value)} style={selectStyle}>
           {EXCHANGES.map(ex => <option key={ex} value={ex}>{ex.toUpperCase()}</option>)}
         </select>
-        <select value={symbol} onChange={e => setSymbol(e.target.value)}
-          style={selectStyle}>
+        <select value={symbol} onChange={e => setSymbol(e.target.value)} style={selectStyle}>
           {SYMBOLS.map(s => <option key={s} value={s}>{s.toUpperCase()}</option>)}
         </select>
-        <select value={bucketSize} onChange={e => setBucketSize(Number(e.target.value))}
-          style={selectStyle}>
+        <select value={bucketSize} onChange={e => setBucketSize(Number(e.target.value))} style={selectStyle}>
           {BUCKET_SIZES.map(s => <option key={s} value={s}>{s} contracts</option>)}
         </select>
-        <select value={windowSize} onChange={e => setWindowSize(Number(e.target.value))}
-          style={selectStyle}>
-          {WINDOW_SIZES.map(s => <option key={s} value={s}>{s} buckets</option>)}
+        <select value={windowSize} onChange={e => setWindowSize(Number(e.target.value))} style={selectStyle}>
+          {WINDOW_SIZES.map(s => <option key={s} value={s}>window: {s}</option>)}
         </select>
+      </div>
+
+      {/* Lookback tabs */}
+      <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
+        {LOOKBACK_OPTIONS.map(opt => (
+          <button key={opt.hours} onClick={() => setLookback(opt.hours)}
+            style={{
+              padding: "4px 12px", borderRadius: 6, fontSize: 11, fontWeight: 700, cursor: "pointer",
+              border: lookback === opt.hours ? "1px solid #32D695" : "1px solid #222",
+              background: lookback === opt.hours ? "#32D69510" : "#111",
+              color: lookback === opt.hours ? "#32D695" : "#666",
+            }}>
+            {opt.label}
+          </button>
+        ))}
+        {historicalCandles > 0 && (
+          <span style={{ fontSize: 10, color: "#444", alignSelf: "center", marginLeft: 6 }}>
+            {historicalCandles} candles → {bucketCount} buckets
+          </span>
+        )}
       </div>
 
       {/* Score Card */}
       <div style={{
         padding: 16, borderRadius: 12, marginBottom: 16,
-        border: `1px solid ${vpinColor}30`,
-        background: `${vpinColor}08`,
+        border: `1px solid ${vpinColor}30`, background: `${vpinColor}08`,
       }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <div style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
@@ -307,40 +374,40 @@ export default function VPINPage() {
           </div>
           <div style={{ textAlign: "right", fontSize: 11, color: "#666", fontFamily: "monospace" }}>
             <div>{price ? `$${price.toLocaleString()}` : "—"}</div>
-            <div>{bucketCount} buckets · {ticks.toLocaleString()} ticks</div>
+            <div>{bucketCount} buckets</div>
           </div>
         </div>
 
         {/* Fill bar */}
         <div style={{ marginTop: 10 }}>
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, color: "#555", marginBottom: 3 }}>
-            <span>Bucket fill</span>
-            <span>{fillPct.toFixed(0)}% ({Math.round(buyAcc + sellAcc)} / {bucketSize})</span>
+            <span>Current bucket</span>
+            <span>{fillPct.toFixed(0)}% ({Math.round(buyAcc + sellAcc).toFixed(1)} / {bucketSize})</span>
           </div>
           <div style={{ height: 6, borderRadius: 3, background: "#1a1a1a", overflow: "hidden" }}>
             <div style={{
               height: "100%", borderRadius: 3, transition: "width 0.3s",
-              width: `${fillPct}%`,
-              background: `linear-gradient(90deg, #32D695, ${vpinColor})`,
+              width: `${fillPct}%`, background: `linear-gradient(90deg, #32D695, ${vpinColor})`,
             }} />
           </div>
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, marginTop: 3 }}>
-            <span style={{ color: "#32D695" }}>Buy: {Math.round(buyAcc)}</span>
-            <span style={{ color: "#FF4C61" }}>Sell: {Math.round(sellAcc)}</span>
+            <span style={{ color: "#32D695" }}>Buy: {buyAcc.toFixed(2)}</span>
+            <span style={{ color: "#FF4C61" }}>Sell: {sellAcc.toFixed(2)}</span>
           </div>
         </div>
       </div>
 
       {/* Price Chart */}
       <div style={{ marginBottom: 4 }}>
-        <span style={{ fontSize: 10, color: "#555", fontWeight: 700, letterSpacing: 1 }}>PRICE</span>
+        <span style={{ fontSize: 10, color: "#4A90D9", fontWeight: 700, letterSpacing: 1 }}>PRICE</span>
+        <span style={{ fontSize: 9, color: "#333", marginLeft: 8 }}>{symbol.toUpperCase()} · {exchange}</span>
       </div>
       <div ref={priceChartDiv} style={{ borderRadius: 8, overflow: "hidden", border: "1px solid #1a1a1a", marginBottom: 16 }} />
 
       {/* VPIN Chart */}
       <div style={{ marginBottom: 4, display: "flex", alignItems: "center", gap: 8 }}>
-        <span style={{ fontSize: 10, color: "#555", fontWeight: 700, letterSpacing: 1 }}>VPIN</span>
-        <span style={{ fontSize: 9, color: "#333" }}>bars = per bucket · line = rolling avg ({windowSize})</span>
+        <span style={{ fontSize: 10, color: "#FF4C61", fontWeight: 700, letterSpacing: 1 }}>VPIN</span>
+        <span style={{ fontSize: 9, color: "#333" }}>bars = per bucket · red line = rolling avg ({windowSize})</span>
       </div>
       <div ref={vpinChartDiv} style={{ borderRadius: 8, overflow: "hidden", border: "1px solid #1a1a1a", marginBottom: 12 }} />
 
@@ -359,8 +426,12 @@ export default function VPINPage() {
         ))}
       </div>
 
+      <p style={{ fontSize: 10, color: "#333", marginTop: 16 }}>
+        Historical VPIN computed from 1-minute candles (MMT buy/sell volume). Live ticks continue from last candle.
+        Based on Easley, López de Prado &amp; O&apos;Hara (2011).
+      </p>
+
       <style>{`
-        @keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: 0.5 } }
         select { background: #111; color: #ccc; }
         option { background: #0a0a0a; }
       `}</style>
@@ -369,13 +440,7 @@ export default function VPINPage() {
 }
 
 const selectStyle: React.CSSProperties = {
-  background: "#111",
-  border: "1px solid #222",
-  borderRadius: 8,
-  padding: "6px 10px",
-  fontSize: 12,
-  color: "#ccc",
-  fontFamily: "monospace",
-  outline: "none",
-  cursor: "pointer",
+  background: "#111", border: "1px solid #222", borderRadius: 8,
+  padding: "6px 10px", fontSize: 12, color: "#ccc", fontFamily: "monospace",
+  outline: "none", cursor: "pointer",
 }
